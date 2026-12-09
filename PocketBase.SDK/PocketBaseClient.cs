@@ -56,14 +56,18 @@ public sealed class PocketBaseClient : IPocketBaseClient
 
     /// <summary>Creates a standalone client without dependency injection.</summary>
     /// <param name="options">Client options (<see cref="PocketBaseOptions.BaseUrl"/> is required).</param>
-    /// <param name="httpClient">Optional HttpClient (the caller keeps its ownership).</param>
+    /// <param name="httpClient">
+    /// Optional HttpClient (the caller keeps its ownership). When omitted, every standalone client shares one
+    /// process-wide connection pool (see <see cref="PocketBaseHttp"/>), so creating many clients doesn't open
+    /// new sockets each time and pooled connections are recycled to pick up DNS changes.
+    /// </param>
     /// <param name="authStore">Optional auth store (defaults to an in-memory <see cref="AuthStore"/>).</param>
     public static PocketBaseClient Create(PocketBaseOptions options, HttpClient? httpClient = null, IAuthStore? authStore = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         if (string.IsNullOrWhiteSpace(options.BaseUrl)) throw new ArgumentException("PocketBase BaseUrl is required.", nameof(options));
 
-        return new PocketBaseClient(new PocketBaseTransport(httpClient ?? new HttpClient(), options, authStore ?? new AuthStore()), options);
+        return new PocketBaseClient(new PocketBaseTransport(httpClient ?? PocketBaseHttp.SharedClient, options, authStore ?? new AuthStore()), options);
     }
 
     internal PocketBaseOptions Options { get; }
@@ -180,7 +184,9 @@ public sealed class PocketBaseClient : IPocketBaseClient
         await state.Lock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_autoRefresh is null || state.Version != _autoRefresh.Version || IsInternalAutoRefreshRequest(options)) return;
+            AutoRefreshState? current;
+            lock (_autoRefreshSync) current = _autoRefresh;
+            if (!ReferenceEquals(current, state)) return; // reset/replaced while waiting for the lock
 
             var isValid = AuthStore.IsValid;
             if (isValid && PocketBaseJwt.IsTokenExpired(AuthStore.Token, state.Threshold))

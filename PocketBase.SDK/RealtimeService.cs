@@ -376,21 +376,24 @@ public sealed class RealtimeService : IRealtimeService, IDisposable
 
             var parser = new SseParser();
 
+            // a single idle timer for the whole connection, re-armed before each read (CancelAfter reschedules it)
+            using var idle = CancellationTokenSource.CreateLinkedTokenSource(token);
+
             while (true)
             {
                 string? line;
-                using (var idle = CancellationTokenSource.CreateLinkedTokenSource(token))
+                idle.CancelAfter(IdleTimeout);
+                try
                 {
-                    idle.CancelAfter(IdleTimeout);
-                    try
-                    {
-                        line = await reader.ReadLineAsync(idle.Token).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) when (!token.IsCancellationRequested)
-                    {
-                        throw new TimeoutException("Realtime connection idle timeout.");
-                    }
+                    line = await reader.ReadLineAsync(idle.Token).ConfigureAwait(false);
                 }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                {
+                    throw new TimeoutException("Realtime connection idle timeout.");
+                }
+
+                // disarm while dispatching (slow callbacks must not count as connection idle time)
+                idle.CancelAfter(Timeout.InfiniteTimeSpan);
 
                 // graceful connection termination (e.g. the server closed an idle client)
                 if (line is null) throw new IOException("The realtime connection was closed by the server.");

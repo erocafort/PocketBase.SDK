@@ -14,13 +14,15 @@ public sealed class RecordService : IRecordService
         ArgumentException.ThrowIfNullOrEmpty(collectionIdOrName);
         _client = client;
         CollectionIdOrName = collectionIdOrName;
+        BaseCollectionPath = "/api/collections/" + Uri.EscapeDataString(collectionIdOrName);
+        BaseCrudPath = BaseCollectionPath + "/records";
     }
 
     public string CollectionIdOrName { get; }
 
-    public string BaseCollectionPath => "/api/collections/" + Uri.EscapeDataString(CollectionIdOrName);
+    public string BaseCollectionPath { get; }
 
-    public string BaseCrudPath => BaseCollectionPath + "/records";
+    public string BaseCrudPath { get; }
 
     private IAuthStore AuthStore => _client.AuthStore;
 
@@ -65,14 +67,32 @@ public sealed class RecordService : IRecordService
     /// <summary>Same as the Dart SDK <c>RecordSubscriptionEvent.fromJson(e.jsonData())</c>.</summary>
     private RecordSubscriptionEvent<T> DecodeSubscriptionEvent<T>(SseMessage e)
     {
-        var data = e.JsonData();
-        var record = data["record"];
+        var result = new RecordSubscriptionEvent<T>();
+        if (e.Data.Length == 0) return result;
 
-        return new RecordSubscriptionEvent<T>
+        JsonDocument doc;
+        try
         {
-            Action = data["action"] is JsonValue a && a.TryGetValue<string>(out var action) ? action : "",
-            Record = record is JsonObject ? Decode<T>(JsonSerializer.SerializeToElement(record)) : default,
-        };
+            doc = JsonDocument.Parse(e.Data);
+        }
+        catch (JsonException)
+        {
+            return result; // non-json data: no action/record (same as JsonData() wrapping it as {"data": ...})
+        }
+
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return result;
+
+            if (root.TryGetProperty("action", out var action) && action.ValueKind == JsonValueKind.String)
+                result.Action = action.GetString()!;
+
+            if (root.TryGetProperty("record", out var record) && record.ValueKind == JsonValueKind.Object)
+                result.Record = Decode<T>(typeof(T) == typeof(JsonElement) ? record.Clone() : record); // the document is disposed below
+
+            return result;
+        }
     }
 
     public Task UnsubscribeAsync(string? topic = null)
@@ -123,9 +143,7 @@ public sealed class RecordService : IRecordService
             ["perPage"] = perPage,
         });
 
-        var data = await _client.SendAsync(BaseCrudPath, send, cancellationToken).ConfigureAwait(false);
-
-        return Decode<ResultList<T>>(data) ?? new ResultList<T>();
+        return await _client.SendAsync<ResultList<T>>(BaseCrudPath, send, cancellationToken).ConfigureAwait(false) ?? new ResultList<T>();
     }
 
     public Task<RecordModel> GetFirstListItemAsync(string filter, RecordListOptions? options = null, CancellationToken cancellationToken = default) =>
@@ -141,8 +159,7 @@ public sealed class RecordService : IRecordService
             ["skipTotal"] = 1,
         });
 
-        var data = await _client.SendAsync(BaseCrudPath, send, cancellationToken).ConfigureAwait(false);
-        var list = Decode<ResultList<T>>(data);
+        var list = await _client.SendAsync<ResultList<T>>(BaseCrudPath, send, cancellationToken).ConfigureAwait(false);
 
         if (list is null || list.Items.Count == 0)
         {
@@ -162,9 +179,7 @@ public sealed class RecordService : IRecordService
             throw new PocketBaseException(_client.BuildUrl(BaseCrudPath + "/"), 404, NotFound("Missing required record id."));
         }
 
-        var data = await _client.SendAsync(RecordPath(id), RequestBuilder.Build(HttpMethod.Get, options), cancellationToken).ConfigureAwait(false);
-
-        return Decode<T>(data)!;
+        return (await _client.SendAsync<T>(RecordPath(id), RequestBuilder.Build(HttpMethod.Get, options), cancellationToken).ConfigureAwait(false))!;
     }
 
     public Task<RecordModel> CreateAsync(object? body = null, RecordOptions? options = null, CancellationToken cancellationToken = default) =>
@@ -175,9 +190,7 @@ public sealed class RecordService : IRecordService
         var send = RequestBuilder.Build(HttpMethod.Post, options);
         send.Body = body;
 
-        var data = await _client.SendAsync(BaseCrudPath, send, cancellationToken).ConfigureAwait(false);
-
-        return Decode<T>(data)!;
+        return (await _client.SendAsync<T>(BaseCrudPath, send, cancellationToken).ConfigureAwait(false))!;
     }
 
     public Task<RecordModel> UpdateAsync(string id, object? body = null, RecordOptions? options = null, CancellationToken cancellationToken = default) =>

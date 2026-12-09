@@ -27,6 +27,8 @@ public sealed class PocketBaseTransport : IPocketBaseTransport
 
     internal PocketBaseOptions Options => _options;
 
+    internal HttpClient HttpClient => _http;
+
     /// <summary>Creates a new transport sharing the same HttpClient and options but with a different auth store (used by impersonate).</summary>
     internal PocketBaseTransport WithAuthStore(IAuthStore authStore) => new(_http, _options, authStore);
 
@@ -45,15 +47,33 @@ public sealed class PocketBaseTransport : IPocketBaseTransport
 
     public async Task<T?> SendAsync<T>(string path, SendOptions? options = null, CancellationToken cancellationToken = default)
     {
-        var data = await SendAsync(path, options, cancellationToken).ConfigureAwait(false);
+        var body = await SendCoreAsync(path, options, cancellationToken).ConfigureAwait(false);
 
-        if (data.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null) return default;
-        if (typeof(T) == typeof(JsonElement)) return (T)(object)data;
+        if (typeof(T) == typeof(JsonElement)) return (T)(object)ParseBody(body);
+        if (IsBlank(body.Utf8)) return default;
 
-        return data.Deserialize<T>(_options.JsonSerializerOptions);
+        try
+        {
+            // deserialize straight from the UTF-8 response bytes (no intermediate string/JsonDocument)
+            return JsonSerializer.Deserialize<T>(body.Utf8, _options.JsonSerializerOptions);
+        }
+        catch (JsonException)
+        {
+            // non-json body, or a json "null" for a non-nullable T: same result as deserializing the parsed body
+            var data = ParseBody(body);
+            if (data.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null) return default;
+            return data.Deserialize<T>(_options.JsonSerializerOptions);
+        }
     }
 
     public async Task<JsonElement> SendAsync(string path, SendOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        var body = await SendCoreAsync(path, options, cancellationToken).ConfigureAwait(false);
+        return ParseBody(body);
+    }
+
+    /// <summary>Sends the request and returns the raw (buffered) response body; throws <see cref="PocketBaseException"/> on errors.</summary>
+    private async Task<ResponseBody> SendCoreAsync(string path, SendOptions? options, CancellationToken cancellationToken)
     {
         options ??= new SendOptions();
 
@@ -112,18 +132,17 @@ public sealed class PocketBaseTransport : IPocketBaseTransport
 
         using (response)
         {
-            var raw = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            var data = ParseBody(raw);
+            var body = await ReadBodyAsync(response, cancellationToken).ConfigureAwait(false);
             var status = (int)response.StatusCode;
 
             if (status >= 400)
             {
                 if (_options.AutoClearAuthStore && status == 401) AuthStore.Clear();
 
-                throw new PocketBaseException(response.RequestMessage?.RequestUri?.ToString() ?? url, status, data);
+                throw new PocketBaseException(response.RequestMessage?.RequestUri?.ToString() ?? url, status, ParseBody(body));
             }
 
-            return data;
+            return body;
         }
     }
 
@@ -166,10 +185,11 @@ public sealed class PocketBaseTransport : IPocketBaseTransport
         var status = (int)response.StatusCode;
         if (status >= 400)
         {
+            using (request)
             using (response)
             {
-                var raw = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-                throw new PocketBaseException(url, status, ParseBody(raw));
+                var body = await ReadBodyAsync(response, cancellationToken).ConfigureAwait(false);
+                throw new PocketBaseException(url, status, ParseBody(body));
             }
         }
 
@@ -182,23 +202,65 @@ public sealed class PocketBaseTransport : IPocketBaseTransport
         HttpContent content => content,
         string s => new StringContent(s, Encoding.UTF8, "application/json"),
         // auto convert to multipart/form-data if the body has FileUpload values (same as the SDKs)
-        _ => PocketBaseFormData.ConvertIfNeeded(body, _options.JsonSerializerOptions)
-            ?? (HttpContent)new StringContent(JsonSerializer.Serialize(body, body.GetType(), _options.JsonSerializerOptions), Encoding.UTF8, "application/json"),
+        _ => (HttpContent?)PocketBaseFormData.ConvertIfNeeded(body, _options.JsonSerializerOptions) ?? CreateJsonContent(body),
     };
 
-    private static JsonElement ParseBody(string raw)
+    // serialized straight to UTF-8 (no intermediate UTF-16 string); same headers as StringContent(json, UTF8, "application/json")
+    private HttpContent CreateJsonContent(object body)
     {
-        if (string.IsNullOrWhiteSpace(raw)) return default;
+        var content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(body, body.GetType(), _options.JsonSerializerOptions));
+        content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
+        return content;
+    }
+
+    /// <summary>A buffered response body (UTF-8 JSON in the normal case) and its declared charset.</summary>
+    private readonly record struct ResponseBody(byte[] Data, string? CharSet)
+    {
+        private static ReadOnlySpan<byte> Utf8Bom => [0xEF, 0xBB, 0xBF];
+
+        public ReadOnlySpan<byte> Utf8 => Data.AsSpan().StartsWith(Utf8Bom) ? Data.AsSpan(Utf8Bom.Length) : Data;
+    }
+
+    private static async Task<ResponseBody> ReadBodyAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        var data = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+        return new ResponseBody(data, response.Content.Headers.ContentType?.CharSet);
+    }
+
+    private static bool IsBlank(ReadOnlySpan<byte> utf8) => utf8.Trim(" \t\r\n"u8).IsEmpty;
+
+    private static JsonElement ParseBody(ResponseBody body)
+    {
+        var utf8 = body.Utf8;
+        if (IsBlank(utf8)) return default;
 
         try
         {
-            using var doc = JsonDocument.Parse(raw);
-            return doc.RootElement.Clone();
+            // the returned element owns its (non pooled) memory: no Clone/Dispose needed
+            return JsonSerializer.Deserialize<JsonElement>(utf8);
         }
         catch (JsonException)
         {
             // custom non-json response (same as the Dart SDK: returned as string)
-            return JsonSerializer.SerializeToElement(raw);
+            return JsonSerializer.SerializeToElement(DecodeText(body));
         }
+    }
+
+    private static string DecodeText(ResponseBody body)
+    {
+        var encoding = Encoding.UTF8;
+        if (!string.IsNullOrEmpty(body.CharSet))
+        {
+            try
+            {
+                encoding = Encoding.GetEncoding(body.CharSet.Trim('"'));
+            }
+            catch (ArgumentException)
+            {
+                // unknown charset: keep UTF-8
+            }
+        }
+
+        return encoding is UTF8Encoding ? encoding.GetString(body.Utf8) : encoding.GetString(body.Data);
     }
 }

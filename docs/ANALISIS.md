@@ -64,6 +64,15 @@ Empaquetado actual:
   `pb.Admins` se mantiene como alias `[Obsolete]` de `Collection("_superusers")`.
 - **Transport:** `HttpClient` tipado (`AddHttpClient<IPocketBaseTransport, PocketBaseTransport>`).
   - El cliente y los servicios son **transitorios**, para no fijar el handler (evita DNS obsoletas).
+  - **Reutilización de conexiones:** el handler primario es un `SocketsHttpHandler` (`PocketBaseHttp.CreateHandler`) con `PooledConnectionLifetime` de 2 min y `HandlerLifetime` infinito.
+    Un único pool de larga vida reutiliza las conexiones y las recicla para refrescar DNS, en lugar de rotar el handler cada 2 min (que tiraba el pool y abría conexiones TCP/TLS nuevas).
+    Se puede sustituir con `ConfigurePrimaryHttpMessageHandler` sobre el builder devuelto.
+  - `PocketBaseClient.Create` sin `HttpClient` usa un `HttpClient` compartido por proceso (antes creaba un `new HttpClient()` por cliente que nunca se liberaba: agotamiento de sockets y DNS fijas).
+- **Rendimiento del pipeline:**
+  - Las respuestas se leen como bytes UTF-8 y `SendAsync<T>` deserializa directamente (antes: string UTF-16 → `JsonDocument` → `Clone` → `Deserialize`). Los cuerpos JSON se serializan directamente a UTF-8.
+  - `AuthStore` cachea el `exp` del token al guardarlo: `IsValid` ya no decodifica el JWT en cada petición.
+  - La detección de ficheros para multipart cachea la reflexión por tipo y descarta sin leer valores los tipos que no pueden contener `FileUpload`.
+  - Realtime: un único temporizador de inactividad por conexión (antes un `CancellationTokenSource` por línea leída) y una sola pasada de parseo por evento de registro.
   - Las personalizaciones equivalentes a `beforeSend`/`afterSend` se hacen con `DelegatingHandler` sobre el `IHttpClientBuilder` que devuelve `AddPocketBase`.
 - **Ciclo de vida:**
   - `IAuthStore` es Scoped por defecto o Singleton; Transient se rechaza.

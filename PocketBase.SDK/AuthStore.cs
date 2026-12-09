@@ -19,6 +19,7 @@ public class AuthStore : IAuthStore
     private readonly List<AuthStoreChangeHandler> _callbacks = new();
     private string _token = string.Empty;
     private RecordModel? _record;
+    private double? _tokenExp; // cached "exp" claim of _token (see PocketBaseJwt.GetExpiration), so IsValid doesn't decode the JWT on every request
 
     public string Token { get { lock (_sync) return _token; } }
 
@@ -29,7 +30,15 @@ public class AuthStore : IAuthStore
     public RecordModel? Model => Record;
 #pragma warning restore CS0618
 
-    public bool IsValid => !PocketBaseJwt.IsTokenExpired(Token);
+    public bool IsValid
+    {
+        get
+        {
+            double? exp;
+            lock (_sync) exp = _tokenExp;
+            return !PocketBaseJwt.IsExpired(exp, 0);
+        }
+    }
 
     public bool IsSuperuser
     {
@@ -57,9 +66,11 @@ public class AuthStore : IAuthStore
 
     public virtual void Save(string? token, RecordModel? record = null)
     {
+        var exp = PocketBaseJwt.GetExpiration(token);
         lock (_sync)
         {
             _token = token ?? string.Empty;
+            _tokenExp = exp;
             _record = record;
         }
         TriggerChange();
@@ -70,6 +81,7 @@ public class AuthStore : IAuthStore
         lock (_sync)
         {
             _token = string.Empty;
+            _tokenExp = null;
             _record = null;
         }
         TriggerChange();

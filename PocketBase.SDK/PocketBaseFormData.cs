@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Reflection;
 using System.Text;
@@ -11,6 +12,41 @@ namespace PocketBase.SDK;
 /// <summary>Port of the JS SDK <c>tools/formdata.ts</c> (multipart conversion of bodies with files).</summary>
 internal static class PocketBaseFormData
 {
+    /// <summary>Readable public properties of a body type, with their JSON attributes (reflection is done once per type).</summary>
+    private sealed record BodyProperty(PropertyInfo Property, string? JsonName, JsonIgnoreCondition? Ignore);
+
+    private sealed record BodyTypeInfo(BodyProperty[] Properties, bool MayContainFiles);
+
+    private static readonly ConcurrentDictionary<Type, BodyTypeInfo> TypeCache = new();
+
+    private static BodyTypeInfo GetTypeInfo(Type type) => TypeCache.GetOrAdd(type, static t =>
+    {
+        var properties = t.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+            .Where(p => p.CanRead && p.GetIndexParameters().Length == 0)
+            .Select(p => new BodyProperty(
+                p,
+                p.GetCustomAttribute<JsonPropertyNameAttribute>()?.Name,
+                p.GetCustomAttribute<JsonIgnoreAttribute>()?.Condition))
+            .ToArray();
+
+        return new BodyTypeInfo(properties, properties.Any(p => CanHoldFile(p.Property.PropertyType)));
+    });
+
+    /// <summary>Whether a value of the declared <paramref name="type"/> could be (or contain, as a collection item) a <see cref="FileUpload"/>.</summary>
+    private static bool CanHoldFile(Type type)
+    {
+        if (type.IsAssignableFrom(typeof(FileUpload))) return true; // FileUpload, object
+        if (type == typeof(string) || !typeof(IEnumerable).IsAssignableFrom(type) || typeof(IDictionary).IsAssignableFrom(type)) return false;
+
+        var itemTypes = type.GetInterfaces().Append(type)
+            .Where(i => i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IEnumerable<>))
+            .Select(i => i.GetGenericArguments()[0])
+            .ToList();
+
+        // non-generic collections may contain anything
+        return itemTypes.Count == 0 || itemTypes.Any(i => i.IsAssignableFrom(typeof(FileUpload)));
+    }
+
     /// <summary>
     /// Returns the top-level body fields (dictionary keys or public properties honoring
     /// <see cref="JsonPropertyNameAttribute"/>/<see cref="JsonIgnoreAttribute"/> and the naming policy),
@@ -38,20 +74,17 @@ internal static class PocketBaseFormData
                 return null;
         }
 
-        var type = body.GetType();
-        if (type.IsPrimitive || type.IsEnum || body is decimal or DateTime or DateTimeOffset or Guid) return null;
+        if (!IsObjectLike(body.GetType())) return null;
 
         var result = new List<KeyValuePair<string, object?>>();
-        foreach (var p in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        foreach (var (p, jsonName, ignore) in GetTypeInfo(body.GetType()).Properties)
         {
-            if (!p.CanRead || p.GetIndexParameters().Length > 0) continue;
+            if (ignore is JsonIgnoreCondition.Always) continue;
 
-            var ignore = p.GetCustomAttribute<JsonIgnoreAttribute>();
             var value = p.GetValue(body);
-            if (ignore is { Condition: JsonIgnoreCondition.Always }) continue;
-            if (ignore is { Condition: JsonIgnoreCondition.WhenWritingNull } && value is null) continue;
+            if (ignore is JsonIgnoreCondition.WhenWritingNull && value is null) continue;
 
-            var name = p.GetCustomAttribute<JsonPropertyNameAttribute>()?.Name
+            var name = jsonName
                 ?? json.PropertyNamingPolicy?.ConvertName(p.Name)
                 ?? p.Name;
 
@@ -60,6 +93,14 @@ internal static class PocketBaseFormData
 
         return result;
     }
+
+    private static bool IsObjectLike(Type type) =>
+        !(type.IsPrimitive || type.IsEnum || type == typeof(decimal) || type == typeof(DateTime) || type == typeof(DateTimeOffset) || type == typeof(Guid));
+
+    // the bodies handled by the GetFields switch cases (not by the reflection based path)
+    private static bool IsSpecialBody(object body) =>
+        body is RecordModel or System.Text.Json.Nodes.JsonObject or JsonElement or IDictionary
+            or IEnumerable<KeyValuePair<string, object?>> or string or HttpContent or IEnumerable;
 
     public static bool HasFileValue(object? value) => value switch
     {
@@ -75,6 +116,10 @@ internal static class PocketBaseFormData
     /// </summary>
     public static MultipartFormDataContent? ConvertIfNeeded(object? body, JsonSerializerOptions json)
     {
+        // fast path for typed objects (the common case): no property can hold a file -> plain JSON, without reading the values
+        if (body is not null && !IsSpecialBody(body) && IsObjectLike(body.GetType()) && !GetTypeInfo(body.GetType()).MayContainFiles)
+            return null;
+
         var fields = GetFields(body, json);
         if (fields is null || !fields.Any(f => HasFileValue(f.Value))) return null;
 
