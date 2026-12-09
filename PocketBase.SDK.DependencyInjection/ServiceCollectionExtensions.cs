@@ -27,7 +27,10 @@ public static class ServiceCollectionExtensions
     /// The <see cref="IRealtimeService"/> (subscriptions + SSE connection) is registered with the same lifetime.
     /// </param>
     /// <returns>The <see cref="IHttpClientBuilder"/> of the underlying client, to add handlers/policies
-    /// (the .NET equivalent of the JS SDK <c>beforeSend</c>/<c>afterSend</c> hooks).</returns>
+    /// (the .NET equivalent of the JS SDK <c>beforeSend</c>/<c>afterSend</c> hooks).
+    /// Its primary handler is <see cref="PocketBaseHttp.CreateHandler"/> with handler rotation disabled
+    /// (connections are recycled by the handler itself); call <c>ConfigurePrimaryHttpMessageHandler</c>
+    /// on the builder to use your own (e.g. proxy or certificate settings).</returns>
     public static IHttpClientBuilder AddPocketBase(
         this IServiceCollection services,
         Action<PocketBaseOptions> configure,
@@ -53,7 +56,13 @@ public static class ServiceCollectionExtensions
         services.AddSingleton(options);
         services.TryAdd(new ServiceDescriptor(typeof(IAuthStore), typeof(AuthStore), authStoreLifetime));
 
-        var builder = services.AddHttpClient<IPocketBaseTransport, PocketBaseTransport>();
+        // Connection reuse: a single long-lived SocketsHttpHandler pool whose connections are recycled every
+        // PocketBaseHttp.PooledConnectionLifetime (DNS changes are picked up), instead of the factory default
+        // (rotate the whole handler every 2 minutes, which drops the pool and opens new TCP/TLS connections).
+        // Both can still be overridden on the returned builder.
+        var builder = services.AddHttpClient<IPocketBaseTransport, PocketBaseTransport>()
+            .ConfigurePrimaryHttpMessageHandler(PocketBaseHttp.CreateHandler)
+            .SetHandlerLifetime(Timeout.InfiniteTimeSpan);
 
         // The realtime service holds the subscriptions and the SSE connection, so it shares the auth session lifetime
         // (the realtime client is authorized with the auth store token). It resolves a fresh transport on each use.

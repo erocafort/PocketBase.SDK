@@ -60,6 +60,8 @@ public class PostsController(IPocketBaseClient pb)
 
 `AddPocketBase` returns the `IHttpClientBuilder` of the underlying client, so you can add resilience handlers or other delegating handlers. The auth store is scoped by default; pass `authStoreLifetime` to change it (transient is not allowed).
 
+Connections are pooled and reused: the client uses one long-lived `SocketsHttpHandler` whose connections are recycled every 2 minutes (`PocketBaseHttp.PooledConnectionLifetime`), so DNS changes are picked up without rotating the whole handler. Call `ConfigurePrimaryHttpMessageHandler(...)` on the returned builder to use your own handler (proxy, certificates...). Standalone clients created with `PocketBaseClient.Create(options)` share a single process-wide pool, so creating many of them doesn't open new sockets.
+
 ### Authentication
 
 ```csharp
